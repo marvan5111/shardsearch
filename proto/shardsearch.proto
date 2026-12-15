@@ -1,0 +1,30 @@
+syntax = "proto3";
+package shardsearch.v1;
+
+service VectorService {
+  // Durably appends a vector and returns its id once it is in the write-ahead log and the index.
+  rpc Insert(InsertRequest) returns (InsertResponse);
+  rpc Search(SearchRequest) returns (SearchResponse);
+  rpc Stats(StatsRequest) returns (StatsResponse);
+}
+
+message InsertRequest { repeated float vector = 1; }
+message InsertResponse { uint32 id = 1; }
+
+message SearchRequest {
+  repeated float vector = 1;
+  uint32 k = 2;
+  // Search-time candidate list size. 0 means "use the server default".
+  uint32 ef = 3;
+}
+message Neighbor { uint32 id = 1; float distance = 2; }
+message SearchResponse { repeated Neighbor neighbors = 1; }
+
+message StatsRequest {}
+message StatsResponse {
+  uint64 vectors = 1;
+  uint32 dim = 2;
+  uint64 wal_bytes = 3;
+  uint64 recovered_records = 4;
+  uint64 truncated_bytes = 5;
+}
