@@ -2,7 +2,8 @@
 
 Needs a running Qdrant (docker run -p 6333:6333 -p 6334:6334 qdrant/qdrant) and `pip install qdrant-client numpy faiss-cpu`.
 Prints a table comparable to `shardsearch-loadgen`: per ef, recall@10 and latency / throughput with 1 client and N clients.
-Both systems are measured the same way: over gRPC on localhost, one query per request, same machine, same data."""
+Caveat: this client is Python and `shardsearch-loadgen` is Rust, so the queries-per-second of the two are NOT comparable (the
+Python client, not the server, is the limit). The recall and the build time are comparable."""
 import sys, time
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
@@ -38,7 +39,7 @@ client.create_collection(
     hnsw_config=models.HnswConfigDiff(m=M, ef_construct=efc),
 )
 t = time.time()
-client.upload_collection(NAME, vectors=base, ids=range(n), batch_size=256, parallel=4)
+client.upload_collection(NAME, vectors=base, ids=range(n), batch_size=256, parallel=1)
 uploaded = time.time() - t
 while client.get_collection(NAME).status != models.CollectionStatus.GREEN:   # GREEN: the HNSW index is built
     time.sleep(1)

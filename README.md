@@ -2,7 +2,7 @@
 
 A distributed vector search engine written in Rust. Built in public, milestone by milestone.
 
-**Status: milestone 6 of 6** (benchmark tooling done; SIFT1M numbers are produced by `bench/sift1m.sh` on your own hardware).
+**Status: all 6 milestones done.** SIFT1M results are below.
 
 ## Architecture
 
@@ -34,7 +34,7 @@ Global vector ids are `(shard << 32) | local_id`, so the router holds no state.
 | 3 | Sharding and router (parallel fan-out, top-k merge) | done |
 | 4 | Leader/follower replication and failover, kill-a-node test | done |
 | 5 | RAG demo, Docker Compose one-command setup, CI | done |
-| 6 | Full benchmark (SIFT1M, vs FAISS and Qdrant), architecture diagram | tooling done, numbers pending a run |
+| 6 | Full benchmark (SIFT1M, vs FAISS and Qdrant), architecture diagram | done |
 
 ## Milestone 1 results
 
@@ -275,13 +275,47 @@ recall measurement (recall@10 against an exact scan):
 - **C. Server over gRPC:** Qdrant (in Docker) with 1 and 16 clients. Skipped with `SKIP_QDRANT=1`.
 
 ```bash
-pip install numpy faiss-cpu qdrant-client     # qdrant-client only for part C
+pip install numpy faiss-cpu h5py qdrant-client     # h5py only if FTP is blocked; qdrant-client only for part C
 bench/sift1m.sh
 ```
 
-B and C are measured the same way (one query per request over loopback gRPC, same machine, same recall target), so they
-can be compared with each other; A is a different, in-process measurement and is only comparable with FAISS. The results
-file is generated, so what it says is what the machine measured. No SIFT1M numbers are claimed here until it has been run.
+### Results (Intel Core i7-14700, 28 threads, 14 GB RAM, Linux; 1M vectors, 1000 queries, M=16, efConstruction=200)
+
+The raw tables are in `bench/results/sift1m.md` and `bench/results/qdrant.txt`. This is one run on one machine, with no
+repetitions, so differences of a few percent are within noise.
+
+**A. Index alone, one thread, against FAISS HNSW.** The two reach slightly different recall at the same `ef`, so the fair
+comparison is throughput at equal recall (interpolated between the measured points):
+
+| recall@10 | ShardSearch (queries/s) | FAISS, one batched call | FAISS, one call per query |
+|---|---|---|---|
+| 0.90 | 5,767 | 5,496 (1.05x) | 4,657 (1.24x) |
+| 0.95 | 3,692 | 3,577 (1.03x) | 3,149 (1.17x) |
+| 0.97 | 2,965 | 2,830 (1.05x) | 2,544 (1.17x) |
+| 0.99 | 1,675 | 1,622 (1.03x) | 1,525 (1.10x) |
+
+**Reading:** ShardSearch's query speed is at parity with FAISS's HNSW (3-5% ahead of its best, batched path, which is
+inside the noise of a single run). Index build took 669 s against FAISS's 941 s (1.4x faster, one thread each).
+At the same `ef` ShardSearch's recall is 0.5 to 1.5 points lower (for example 0.913 against 0.926 at ef=40), so my
+graph is a little less accurate per unit of search effort; closing that gap is future work.
+
+**B. ShardSearch server over gRPC (one node, WAL without fsync).** Inserting 1,000,000 vectors with 16 clients ran at
+1,152 inserts/s (writes are serialised behind one lock). Searches, with recall measured against an exact scan:
+
+| ef | recall@10 | 1 client: queries/s, p50, p99 | 16 clients: queries/s, p50, p99 |
+|---|---|---|---|
+| 40 | 0.913 | 1,185 / 0.86 ms / 1.0 ms | 9,922 / 1.5 ms / 2.3 ms |
+| 80 | 0.970 | 954 / 1.06 ms / 1.2 ms | 8,569 / 1.8 ms / 2.8 ms |
+| 160 | 0.991 | 734 / 1.4 ms / 1.6 ms | 7,009 / 2.2 ms / 3.3 ms |
+
+**C. Qdrant: no speed comparison is claimed.** Qdrant ran with the same M and ef_construct, and it reaches much higher
+recall at the same `ef` setting (0.988 at ef=40, where ShardSearch has 0.913). I do not compare its queries per second with
+ShardSearch's, because the measurement is not like for like: Qdrant was queried from a Python client, ShardSearch from a
+Rust one. Qdrant's median latency was 3.9 ms at ef=10, when the server's own search work is a fraction of a millisecond, and
+its 16-client p99 was 50 to 70 ms; that points at the client (Python, one process) as the limit. What the run does show:
+Qdrant uploaded and indexed 1M vectors in 78 s using many threads, against ShardSearch's 669 s single-threaded build, and
+it is a mature system with features ShardSearch does not have (filtering, quantisation, persistence tuning, a cluster
+protocol). A fair speed comparison would use the same client for both; that is not done here.
 
 ## Run it
 

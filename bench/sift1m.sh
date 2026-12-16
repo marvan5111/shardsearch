@@ -6,8 +6,9 @@
 #
 # Parts:  A  index alone, in process: ShardSearch (bench) vs FAISS HNSW, 1 thread, same M / efConstruction
 #         B  ShardSearch server over gRPC (loadgen), 1 and 16 clients
-#         C  Qdrant over gRPC (docker), same data and parameters, same client counts
-# Needs: cargo, python3 with numpy faiss-cpu (part A), plus qdrant-client and docker (part C), and ~3 GB RAM.
+#         C  Qdrant over gRPC (docker), same data and parameters (its client is Python: compare recall and build time, not QPS)
+# Needs: cargo, python3 with numpy faiss-cpu h5py (part A), plus qdrant-client and docker (part C), and ~3 GB RAM.
+# Download: the original FTP server first; if FTP is blocked, the same data as an HDF5 file over HTTP (needs h5py).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 M=${M:-16}; EFC=${EFC:-200}; EFS=${EFS:-10,20,40,80,160,320}; CLIENTS=${CLIENTS:-16}; QUERIES=${QUERIES:-1000}
@@ -17,10 +18,27 @@ cargo build --release --bins 2>&1 | tail -1
 
 # BASE_FILE / QUERY_FILE substitute another dataset (used to smoke-test this script on a small file).
 if [ -z "${BASE_FILE:-}" ] && [ ! -f "$D/sift/sift_base.fvecs" ]; then
-  echo "downloading SIFT1M (about 160 MB) from the TEXMEX corpus..."
-  curl -fL --retry 3 -o "$D/sift.tar.gz" ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz \
-    || { echo "download failed; fetch sift.tar.gz from http://corpus-texmex.irisa.fr/ and extract it to $D/sift/" >&2; exit 1; }
-  tar -xzf "$D/sift.tar.gz" -C "$D"
+  mkdir -p "$D/sift"
+  echo "downloading SIFT1M: trying the original FTP server first (20 s limit; many networks block FTP)..."
+  if curl -fL --connect-timeout 20 --retry 0 -o "$D/sift.tar.gz" ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz; then
+    tar -xzf "$D/sift.tar.gz" -C "$D"
+  else
+    echo "FTP failed; using the same dataset over HTTP from ann-benchmarks (501 MB) and converting it to .fvecs"
+    [ -f "$D/sift-128-euclidean.hdf5" ] || curl -fL --retry 3 --continue-at - -o "$D/sift-128-euclidean.hdf5" http://ann-benchmarks.com/sift-128-euclidean.hdf5
+    python3 - "$D" <<'PY'
+import sys, h5py, numpy as np
+d = sys.argv[1]
+f = h5py.File(f"{d}/sift-128-euclidean.hdf5", "r")
+for name, out in (("train", "sift_base.fvecs"), ("test", "sift_query.fvecs")):
+    a = np.asarray(f[name], dtype=np.float32)
+    n, dim = a.shape
+    buf = np.empty((n, dim + 1), dtype=np.float32)
+    buf.view(np.int32)[:, 0] = dim          # .fvecs rows: [dim as int32][dim x float32]
+    buf[:, 1:] = a
+    buf.tofile(f"{d}/sift/{out}")
+    print(f"wrote {d}/sift/{out}: {n} x {dim}")
+PY
+  fi
 fi
 BASE=${BASE_FILE:-$D/sift/sift_base.fvecs}
 QUERY=$D/query_$QUERIES.fvecs
