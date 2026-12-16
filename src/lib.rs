@@ -9,6 +9,7 @@ pub mod datagen;
 pub mod distance;
 pub mod engine;
 pub mod hnsw;
+pub mod rag;
 pub mod replication;
 pub mod router;
 pub mod service;

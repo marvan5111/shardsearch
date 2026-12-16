@@ -25,9 +25,9 @@
 
 use crate::engine::{Engine, EngineError};
 use crate::service::pb::{
-    replica_service_client::ReplicaServiceClient, replica_service_server::ReplicaService, AddFollowerRequest, AppendReason,
-    AppendRequest, AppendResponse, Entry, EpochAtRequest, EpochAtResponse, FenceRequest, FollowerInfo, NodeStatusRequest, NodeStatusResponse,
-    PromoteRequest, TruncateRequest,
+    replica_service_client::ReplicaServiceClient, replica_service_server::ReplicaService, AddFollowerRequest, AppendReason, AppendRequest,
+    AppendResponse, Entry, EpochAtRequest, EpochAtResponse, FenceRequest, FollowerInfo, NodeStatusRequest, NodeStatusResponse, PromoteRequest,
+    TruncateRequest,
 };
 use std::fs::{self, File};
 use std::future::Future;
@@ -178,11 +178,7 @@ impl Replication {
             epoch: st.epoch,
             len: self.engine.len(),
             last_entry_epoch: self.engine.last_entry_epoch(),
-            followers: st
-                .followers
-                .iter()
-                .map(|f| FollowerInfo { addr: f.addr.clone(), down: f.down_until.map_or(false, |t| t > now) })
-                .collect(),
+            followers: st.followers.iter().map(|f| FollowerInfo { addr: f.addr.clone(), down: f.down_until.is_some_and(|t| t > now) }).collect(),
         }
     }
 
@@ -235,7 +231,7 @@ impl Replication {
             }
             let now = Instant::now();
             let f: Vec<(usize, ReplicaClient)> =
-                st.followers.iter().enumerate().filter(|(_, f)| f.down_until.map_or(true, |t| t <= now)).map(|(i, f)| (i, f.client.clone())).collect();
+                st.followers.iter().enumerate().filter(|(_, f)| f.down_until.is_none_or(|t| t <= now)).map(|(i, f)| (i, f.client.clone())).collect();
             (st.epoch, f)
         };
 
@@ -301,7 +297,8 @@ impl Replication {
     async fn replicate_one(&self, mut client: ReplicaClient, epoch: u64, index: u64, v: &[f32]) -> Result<(), ReplError> {
         for attempt in 0..2 {
             let prev = if index == 0 { 0 } else { self.engine.entry_epoch(index - 1).unwrap_or(0) };
-            let req = AppendRequest { leader_epoch: epoch, prev_entry_epoch: prev, entries: vec![Entry { index, entry_epoch: epoch, vector: v.to_vec() }] };
+            let req =
+                AppendRequest { leader_epoch: epoch, prev_entry_epoch: prev, entries: vec![Entry { index, entry_epoch: epoch, vector: v.to_vec() }] };
             let resp = self.call(client.append(req)).await?.into_inner();
             match resp.reason() {
                 AppendReason::Ok => return Ok(()),
@@ -490,4 +487,3 @@ impl ReplicaService for Replication {
         Ok(Response::new(Replication::status(self)))
     }
 }
-

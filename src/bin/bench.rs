@@ -21,7 +21,18 @@ struct Args {
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { n: 100_000, dim: 128, queries: 1000, k: 10, m: 16, efc: 200, efs: vec![10, 20, 40, 80, 160, 320], base: None, query: None, dump: None };
+    let mut a = Args {
+        n: 100_000,
+        dim: 128,
+        queries: 1000,
+        k: 10,
+        m: 16,
+        efc: 200,
+        efs: vec![10, 20, 40, 80, 160, 320],
+        base: None,
+        query: None,
+        dump: None,
+    };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
@@ -127,12 +138,6 @@ fn main() {
         }
         let secs = t_all.elapsed().as_secs_f64();
         lat.sort_by(|x, y| x.total_cmp(y));
-        println!(
-            "| {ef} | {:.4} | {:.0} | {:.0} | {:.0} |",
-            hits as f64 / (nq * a.k) as f64,
-            pct(&lat, 0.50),
-            pct(&lat, 0.99),
-            nq as f64 / secs
-        );
+        println!("| {ef} | {:.4} | {:.0} | {:.0} | {:.0} |", hits as f64 / (nq * a.k) as f64, pct(&lat, 0.50), pct(&lat, 0.99), nq as f64 / secs);
     }
 }

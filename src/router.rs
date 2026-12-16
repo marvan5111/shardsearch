@@ -25,8 +25,8 @@
 
 use crate::service::pb::{
     self, replica_service_client::ReplicaServiceClient, vector_service_client::VectorServiceClient, vector_service_server::VectorService,
-    AddFollowerRequest, FenceRequest, InsertRequest, InsertResponse, Neighbor, NodeStatusRequest, NodeStatusResponse, PromoteRequest,
-    SearchRequest, SearchResponse, StatsRequest, StatsResponse,
+    AddFollowerRequest, FenceRequest, InsertRequest, InsertResponse, Neighbor, NodeStatusRequest, NodeStatusResponse, PromoteRequest, SearchRequest,
+    SearchResponse, StatsRequest, StatsResponse,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -51,10 +51,8 @@ pub fn split_id(id: u64) -> (usize, u64) {
 /// Merges per-group result lists (each sorted nearest first) into the global top `k`.
 /// `lists[i]` holds the results of group `i` with local ids.
 pub fn merge_topk(lists: &[(usize, Vec<Neighbor>)], k: usize) -> Vec<Neighbor> {
-    let mut all: Vec<Neighbor> = lists
-        .iter()
-        .flat_map(|(shard, hits)| hits.iter().map(move |h| Neighbor { id: global_id(*shard, h.id), distance: h.distance }))
-        .collect();
+    let mut all: Vec<Neighbor> =
+        lists.iter().flat_map(|(shard, hits)| hits.iter().map(move |h| Neighbor { id: global_id(*shard, h.id), distance: h.distance })).collect();
     all.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
     all.truncate(k);
     all
@@ -73,7 +71,12 @@ pub struct RouterConfig {
 
 impl Default for RouterConfig {
     fn default() -> Self {
-        RouterConfig { timeout: Duration::from_millis(2000), allow_partial: false, failover_wait: Duration::from_secs(8), tick: Duration::from_millis(200) }
+        RouterConfig {
+            timeout: Duration::from_millis(2000),
+            allow_partial: false,
+            failover_wait: Duration::from_secs(8),
+            tick: Duration::from_millis(200),
+        }
     }
 }
 
@@ -281,7 +284,7 @@ async fn reconcile(gi: usize, g: &Group, cfg: &RouterConfig) {
                 let mut c = g.replicas[i].ctl.clone();
                 let _ = tokio::time::timeout(probe, c.fence(FenceRequest { epoch: max_epoch })).await;
             }
-            let attached = ls.followers.iter().find(|f| f.addr == g.replicas[i].addr).map_or(false, |f| !f.down);
+            let attached = ls.followers.iter().find(|f| f.addr == g.replicas[i].addr).is_some_and(|f| !f.down);
             // A leader commits as soon as `min_sync` followers acknowledge, so a slower follower can be left behind and is
             // normally repaired by the next write. If writes have stopped, nothing would repair it: the coordinator does.
             let behind = quiet && (s.len != ls.len || s.last_entry_epoch != ls.last_entry_epoch);

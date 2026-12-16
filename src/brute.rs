@@ -20,7 +20,7 @@ impl Ord for Item {
 /// Returns ids of the `k` nearest vectors to `q`, nearest first.
 /// `data` is row-major with `dim` floats per vector.
 pub fn exact_knn(data: &[f32], dim: usize, q: &[f32], k: usize) -> Vec<u32> {
-    assert!(dim > 0 && data.len() % dim == 0 && q.len() == dim);
+    assert!(dim > 0 && data.len().is_multiple_of(dim) && q.len() == dim);
     let mut heap: BinaryHeap<Item> = BinaryHeap::with_capacity(k + 1);
     for (i, v) in data.chunks_exact(dim).enumerate() {
         let d = l2_sq(q, v);

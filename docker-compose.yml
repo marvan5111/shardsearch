@@ -1,0 +1,59 @@
+# One command: `docker compose up --build`.
+# Cluster: 2 shards x 3 replicas each (6 nodes), one router that also does failover, published on localhost:50100.
+# Try it:
+#   docker compose run --rm rag ingest /corpus          # embed and insert the README and proto file
+#   docker compose run --rm rag ask "how does failover work"
+#   docker compose kill s1a                             # kill a node; ask again, the cluster keeps answering
+x-node: &node
+  build: .
+  command: ["shardsearch-server", "--dir", "/data", "--dim", "256", "--addr", "0.0.0.0:50051", "--sync", "always", "--replicated", "--min-sync", "1"]
+  restart: unless-stopped
+
+services:
+  s1a:
+    <<: *node
+    volumes: [s1a-data:/data]
+  s1b:
+    <<: *node
+    volumes: [s1b-data:/data]
+  s1c:
+    <<: *node
+    volumes: [s1c-data:/data]
+  s2a:
+    <<: *node
+    volumes: [s2a-data:/data]
+  s2b:
+    <<: *node
+    volumes: [s2b-data:/data]
+  s2c:
+    <<: *node
+    volumes: [s2c-data:/data]
+  router:
+    build: .
+    command: ["shardsearch-router", "--addr", "0.0.0.0:50100", "--shards", "http://s1a:50051+http://s1b:50051+http://s1c:50051,http://s2a:50051+http://s2b:50051+http://s2c:50051"]
+    depends_on: [s1a, s1b, s1c, s2a, s2b, s2c]
+    ports: ["50100:50100"]
+    restart: unless-stopped
+
+  # Not started by `up`; run it with `docker compose run --rm rag ...`.
+  rag:
+    build: .
+    profiles: ["tools"]
+    entrypoint: ["shardsearch-rag"]
+    environment:
+      SHARDSEARCH_ADDR: http://router:50100
+      SHARDSEARCH_STORE: /store/chunks.tsv
+    volumes:
+      - rag-store:/store
+      - ./README.md:/corpus/README.md:ro
+      - ./proto:/corpus/proto:ro
+    depends_on: [router]
+
+volumes:
+  s1a-data:
+  s1b-data:
+  s1c-data:
+  s2a-data:
+  s2b-data:
+  s2c-data:
+  rag-store:

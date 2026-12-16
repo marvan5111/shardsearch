@@ -126,7 +126,7 @@ impl Group {
             ctl(*p).await;
         }
         let router_port = free_port();
-        let router = Some(start_router(router_port, &[ports.clone()]));
+        let router = Some(start_router(router_port, std::slice::from_ref(&ports)));
         let client = data(router_port).await;
         (Group { _dirs: dirs, dir_paths, ports, nodes, router, router_port, min_sync }, client)
     }
@@ -139,7 +139,7 @@ impl Group {
                 continue;
             }
             if let Some(s) = status(*p).await {
-                if s.role == "leader" && best.map_or(true, |(e, _)| s.epoch > e) {
+                if s.role == "leader" && best.is_none_or(|(e, _)| s.epoch > e) {
                     best = Some((s.epoch, *p));
                 }
             }
@@ -199,7 +199,7 @@ async fn is_present(c: &mut Data, v: &[f32]) -> bool {
     let end = Instant::now() + Duration::from_secs(20);
     loop {
         match c.search(SearchRequest { vector: v.to_vec(), k: 1, ef: 64 }).await {
-            Ok(r) => return r.into_inner().neighbors.first().map_or(false, |n| n.distance < 1e-9),
+            Ok(r) => return r.into_inner().neighbors.first().is_some_and(|n| n.distance < 1e-9),
             Err(e) => {
                 assert!(Instant::now() < end, "search never succeeded: {e}");
                 tokio::time::sleep(Duration::from_millis(50)).await;

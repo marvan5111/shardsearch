@@ -118,7 +118,8 @@ async fn kill_dash_9_under_concurrent_load() {
     let c = connect(port).await;
 
     // Eight writers insert until the server dies. Record every insert the server acknowledged.
-    let acked: Arc<Mutex<Vec<(u64, Vec<f32>)>>> = Arc::new(Mutex::new(Vec::new()));
+    type Acked = Arc<Mutex<Vec<(u64, Vec<f32>)>>>;
+    let acked: Acked = Arc::new(Mutex::new(Vec::new()));
     let mut writers = Vec::new();
     for w in 0..8u64 {
         let (mut c, acked) = (c.clone(), acked.clone());

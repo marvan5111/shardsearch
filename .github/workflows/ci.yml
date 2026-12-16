@@ -1,0 +1,41 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo build --release --all-targets
+      - run: cargo test --release
+      # Clippy gains new lints with every Rust release, so it reports but does not fail the build.
+      - run: cargo clippy --release --all-targets
+        continue-on-error: true
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config -q
+      - run: docker compose --profile tools build
+      - name: bring the cluster up and run the RAG demo against it
+        run: |
+          docker compose up -d
+          docker compose run --rm rag ingest /corpus
+          docker compose run --rm rag ask --k 1 "how does failover work" | tee out.txt
+          grep -q "README.md" out.txt
+      - name: kill a node, the cluster must keep answering
+        run: |
+          docker compose kill s1a s2a
+          sleep 5
+          docker compose run --rm rag ask --k 1 "how does failover work" | grep -q "README.md"
+      - if: failure()
+        run: docker compose logs --tail=80

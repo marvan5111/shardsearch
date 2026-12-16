@@ -24,10 +24,15 @@ use std::sync::{Mutex, RwLock};
 
 #[derive(Debug)]
 pub enum EngineError {
-    BadDimension { expected: usize, got: usize },
+    BadDimension {
+        expected: usize,
+        got: usize,
+    },
     NonFinite,
     /// A replica was asked to append entry `index` but its log has `len` entries.
-    OutOfSequence { len: u64 },
+    OutOfSequence {
+        len: u64,
+    },
     /// `stage` was called while another staged entry was still undecided.
     AlreadyStaged,
     Io(io::Error),
@@ -219,12 +224,7 @@ impl Engine {
     }
 
     pub fn stats(&self) -> EngineStats {
-        EngineStats {
-            vectors: self.len(),
-            dim: self.dim,
-            wal_bytes: self.wal.lock().unwrap().len_bytes(),
-            recovery: self.recovery,
-        }
+        EngineStats { vectors: self.len(), dim: self.dim, wal_bytes: self.wal.lock().unwrap().len_bytes(), recovery: self.recovery }
     }
 
     pub fn dim(&self) -> usize {

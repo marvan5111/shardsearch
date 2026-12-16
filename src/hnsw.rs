@@ -273,11 +273,7 @@ impl Hnsw {
     /// Recompute the link list of `node` on `layer` after it overflowed.
     fn shrunk_links(&self, node: u32, layer: usize, mmax: usize) -> Vec<u32> {
         let nv = self.vec(node);
-        let mut cands: Vec<Cand> = self
-            .neighbors(node, layer)
-            .iter()
-            .map(|&id| Cand { d: l2_sq(nv, self.vec(id)), id })
-            .collect();
+        let mut cands: Vec<Cand> = self.neighbors(node, layer).iter().map(|&id| Cand { d: l2_sq(nv, self.vec(id)), id }).collect();
         cands.sort();
         self.select_neighbors(&cands, mmax).into_iter().map(|c| c.id).collect()
     }

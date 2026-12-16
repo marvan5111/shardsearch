@@ -2,7 +2,7 @@
 
 A distributed vector search engine written in Rust. Built in public, milestone by milestone.
 
-**Status: milestone 4 of 6** (sharded, replicated cluster with automatic failover).
+**Status: milestone 5 of 6** (replicated cluster, RAG demo, one-command setup, CI).
 
 ## Roadmap
 
@@ -12,7 +12,7 @@ A distributed vector search engine written in Rust. Built in public, milestone b
 | 2 | Write-ahead log, crash recovery, gRPC API | done |
 | 3 | Sharding and router (parallel fan-out, top-k merge) | done |
 | 4 | Leader/follower replication and failover, kill-a-node test | done |
-| 5 | RAG demo, Docker Compose one-command setup, CI | next |
+| 5 | RAG demo, Docker Compose one-command setup, CI | done |
 | 6 | Full benchmark write-up (SIFT1M, vs FAISS and Qdrant), architecture diagram | |
 
 ## Milestone 1 results
@@ -210,6 +210,39 @@ Time from killing the leader to the first successful write through the router wa
   With `min-sync 0` writes continue but an acknowledged write may exist only on the leader.
 - Searches go to the leader only, so followers add durability, not search throughput.
 
+## Milestone 5: RAG demo, one-command cluster, CI
+
+```bash
+docker compose up --build                              # 2 shards x 3 replicas + router, on localhost:50100
+docker compose run --rm rag ingest /corpus             # chunk, embed and insert this README and the proto file
+docker compose run --rm rag ask "how does failover work"
+docker compose run --rm rag ask --prompt "what is promoted on failover"   # prints an LLM-ready prompt with the context
+docker compose kill s1a s2a                            # kill nodes; ask again, the cluster keeps answering
+```
+
+Without Docker, `scripts/demo-local.sh` runs the same topology as plain processes, ingests the README and proto file,
+asks a question, kills a node in each shard with `kill -9`, asks again and prints the router's election log.
+
+**What the demo is, and is not.** `shardsearch-rag` splits files into chunks, embeds each chunk, inserts the vectors
+through the router, and keeps `id -> (file, text)` in a plain text file. `ask` embeds the question, searches the
+cluster and prints the matching chunks (or a prompt for a language model; it does not call one). The embedder is
+**lexical**: a hashed bag of words and word pairs with crude stemming, no model download and no network. It matches shared
+words, not meaning, so "car" will not find "automobile", and on the README it returns topical but not always the best chunk.
+It is a stand-in so the pipeline runs anywhere; any model that outputs a fixed-size vector can replace
+`rag::embed` (and `--dim`) without touching the search engine. The vector search, replication and failover underneath
+are the real parts.
+
+**Docker.** One image holds all binaries. It builds for a generic CPU: the repo's `.cargo/config.toml` uses
+`target-cpu=native`, which is right for benchmarking on your own machine but would crash with "illegal instruction"
+on a different CPU, so the Dockerfile removes it. For a faster distance kernel on a known CPU, build with
+`--build-arg RUSTFLAGS="-C target-cpu=x86-64-v3"`. The compose file's configuration is validated (`docker compose config`),
+but I could not run Docker in my development environment, so the image build and the compose run are exercised by the CI
+job below and by you, not by me; the same topology and flags were run natively with `scripts/demo-local.sh`.
+
+**CI** (`.github/workflows/ci.yml`): `cargo fmt --check`, build, the whole test suite (unit, crash recovery, sharding,
+replication, RAG), clippy (reported, not enforced, since new Rust versions add lints), and a Docker job that brings the
+cluster up, runs the RAG demo, kills two nodes and asks again.
+
 ## Run it
 
 ```bash
@@ -242,5 +275,8 @@ cargo run --release --bin shardsearch-loadgen -- --dim 128 --inserts 5000 --sear
 - `src/router.rs`: sharding router and failover coordinator (id scheme, fan-out, top-k merge, failure policy, leader election)
 - `src/replication.rs`: leader write path, log repair, epoch fencing, the replica RPCs
 - `src/bin/shardsearch-server.rs`, `src/bin/shardsearch-router.rs`, `src/bin/shardsearch-loadgen.rs`: node, router, load generator (with recall check)
-- `scripts/cluster.sh`: start a local cluster, load it, clean up
-- `tests/crash_recovery.rs`, `tests/sharding.rs`, `tests/replication.rs`: end-to-end tests against the real binaries
+- `src/rag.rs`, `src/bin/shardsearch-rag.rs`: RAG demo (lexical embedder, chunker, ingest/ask CLI)
+- `Dockerfile`, `docker-compose.yml`, `.github/workflows/ci.yml`: one-command cluster and CI
+- `scripts/cluster.sh`: start a local cluster (`REPLICAS=3` for replicated shards), load it, clean up
+- `scripts/demo-local.sh`: the compose cluster plus the RAG demo and a node kill, without Docker
+- `tests/crash_recovery.rs`, `tests/sharding.rs`, `tests/replication.rs`, `tests/rag.rs`: end-to-end tests against the real binaries

@@ -142,7 +142,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let truth_ids: Vec<u64> = truth.iter().map(|&i| inserted_ids[i as usize]).collect();
                 hits += answers[qi].iter().filter(|id| truth_ids.contains(id)).count();
             }
-            println!("\nrecall@{}: {:.4} ({} queries, ef {}, exact scan over {} vectors)", a.k, hits as f64 / (q * a.k as usize) as f64, q, if a.ef == 0 { "server default".to_string() } else { a.ef.to_string() }, a.inserts);
+            println!(
+                "\nrecall@{}: {:.4} ({} queries, ef {}, exact scan over {} vectors)",
+                a.k,
+                hits as f64 / (q * a.k as usize) as f64,
+                q,
+                if a.ef == 0 { "server default".to_string() } else { a.ef.to_string() },
+                a.inserts
+            );
         }
     }
     Ok(())
