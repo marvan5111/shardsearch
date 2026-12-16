@@ -2,7 +2,28 @@
 
 A distributed vector search engine written in Rust. Built in public, milestone by milestone.
 
-**Status: milestone 5 of 6** (replicated cluster, RAG demo, one-command setup, CI).
+**Status: milestone 6 of 6** (benchmark tooling done; SIFT1M numbers are produced by `bench/sift1m.sh` on your own hardware).
+
+## Architecture
+
+```mermaid
+flowchart LR
+  C["Client or RAG demo"] -->|gRPC| R["Router and failover coordinator<br/>(stateless)"]
+  R -->|"insert: round-robin to one shard<br/>search: fan out to all, merge top-k"| L0 & L1
+  subgraph S0["Shard 0 (replicated group)"]
+    L0["Leader"] -->|"log entry, acknowledged by min-sync followers"| F0a["Follower"]
+    L0 --> F0b["Follower"]
+  end
+  subgraph S1["Shard 1 (replicated group)"]
+    L1["Leader"] --> F1a["Follower"]
+    L1 --> F1b["Follower"]
+  end
+  R -.->|"status every 200 ms, promote, fence, re-attach"| S0
+  R -.-> S1
+```
+
+Inside every node a write goes `write-ahead log (checksummed, fsync)` then `HNSW index`; on restart the log is replayed.
+Global vector ids are `(shard << 32) | local_id`, so the router holds no state.
 
 ## Roadmap
 
@@ -13,7 +34,7 @@ A distributed vector search engine written in Rust. Built in public, milestone b
 | 3 | Sharding and router (parallel fan-out, top-k merge) | done |
 | 4 | Leader/follower replication and failover, kill-a-node test | done |
 | 5 | RAG demo, Docker Compose one-command setup, CI | done |
-| 6 | Full benchmark write-up (SIFT1M, vs FAISS and Qdrant), architecture diagram | |
+| 6 | Full benchmark (SIFT1M, vs FAISS and Qdrant), architecture diagram | tooling done, numbers pending a run |
 
 ## Milestone 1 results
 
@@ -243,6 +264,25 @@ job below and by you, not by me; the same topology and flags were run natively w
 replication, RAG), clippy (reported, not enforced, since new Rust versions add lints), and a Docker job that brings the
 cluster up, runs the RAG demo, kills two nodes and asks again.
 
+## Benchmark on SIFT1M
+
+`bench/sift1m.sh` downloads SIFT1M (1,000,000 vectors, 128 dims, about 160 MB) and writes `bench/results/sift1m.md` with the
+CPU model, thread count and commit at the top. It runs three comparisons with the same M (16), efConstruction (200), data and
+recall measurement (recall@10 against an exact scan):
+
+- **A. Index alone, in process, one thread:** ShardSearch's `bench` against FAISS HNSW.
+- **B. Server over gRPC:** ShardSearch (one node) with 1 and 16 clients.
+- **C. Server over gRPC:** Qdrant (in Docker) with 1 and 16 clients. Skipped with `SKIP_QDRANT=1`.
+
+```bash
+pip install numpy faiss-cpu qdrant-client     # qdrant-client only for part C
+bench/sift1m.sh
+```
+
+B and C are measured the same way (one query per request over loopback gRPC, same machine, same recall target), so they
+can be compared with each other; A is a different, in-process measurement and is only comparable with FAISS. The results
+file is generated, so what it says is what the machine measured. No SIFT1M numbers are claimed here until it has been run.
+
 ## Run it
 
 ```bash
@@ -277,6 +317,7 @@ cargo run --release --bin shardsearch-loadgen -- --dim 128 --inserts 5000 --sear
 - `src/bin/shardsearch-server.rs`, `src/bin/shardsearch-router.rs`, `src/bin/shardsearch-loadgen.rs`: node, router, load generator (with recall check)
 - `src/rag.rs`, `src/bin/shardsearch-rag.rs`: RAG demo (lexical embedder, chunker, ingest/ask CLI)
 - `Dockerfile`, `docker-compose.yml`, `.github/workflows/ci.yml`: one-command cluster and CI
+- `bench/sift1m.sh`, `bench/faiss_baseline.py`, `bench/qdrant_baseline.py`: the SIFT1M benchmark and its baselines
 - `scripts/cluster.sh`: start a local cluster (`REPLICAS=3` for replicated shards), load it, clean up
 - `scripts/demo-local.sh`: the compose cluster plus the RAG demo and a node kill, without Docker
 - `tests/crash_recovery.rs`, `tests/sharding.rs`, `tests/replication.rs`, `tests/rag.rs`: end-to-end tests against the real binaries
