@@ -43,7 +43,7 @@ fn vectors(n: usize, seed: u64) -> Vec<Vec<f32>> {
     (0..n).map(|_| (0..DIM).map(|_| r.gen::<f32>()).collect()).collect()
 }
 
-async fn assert_finds(c: &mut VectorServiceClient<Channel>, id: u32, v: &[f32]) {
+async fn assert_finds(c: &mut VectorServiceClient<Channel>, id: u64, v: &[f32]) {
     let hits = c.search(SearchRequest { vector: v.to_vec(), k: 1, ef: 50 }).await.unwrap().into_inner().neighbors;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, id, "acknowledged vector {id} is missing after restart");
@@ -60,7 +60,7 @@ async fn kill_dash_9_loses_no_acknowledged_insert() {
     let vs = vectors(300, 1);
     for (i, v) in vs.iter().enumerate() {
         let id = c.insert(InsertRequest { vector: v.clone() }).await.unwrap().into_inner().id;
-        assert_eq!(id, i as u32);
+        assert_eq!(id, i as u64);
     }
     kill9(server);
 
@@ -72,7 +72,7 @@ async fn kill_dash_9_loses_no_acknowledged_insert() {
     assert_eq!(s.recovered_records, 300);
     assert_eq!(s.truncated_bytes, 0);
     for i in (0..300).step_by(7) {
-        assert_finds(&mut c, i as u32, &vs[i]).await;
+        assert_finds(&mut c, i as u64, &vs[i]).await;
     }
     kill9(server);
 }
@@ -118,7 +118,7 @@ async fn kill_dash_9_under_concurrent_load() {
     let c = connect(port).await;
 
     // Eight writers insert until the server dies. Record every insert the server acknowledged.
-    let acked: Arc<Mutex<Vec<(u32, Vec<f32>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let acked: Arc<Mutex<Vec<(u64, Vec<f32>)>>> = Arc::new(Mutex::new(Vec::new()));
     let mut writers = Vec::new();
     for w in 0..8u64 {
         let (mut c, acked) = (c.clone(), acked.clone());

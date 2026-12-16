@@ -78,16 +78,49 @@ impl Visited {
     }
 }
 
+/// Per-thread buffers reused across searches so the hot path does not allocate.
+struct Scratch {
+    vis: Visited,
+    cand: BinaryHeap<Reverse<Cand>>,
+    top: BinaryHeap<Cand>,
+    out: Vec<Cand>,
+    pending: Vec<u32>,
+}
+impl Scratch {
+    fn new() -> Self {
+        Scratch { vis: Visited::new(), cand: BinaryHeap::new(), top: BinaryHeap::new(), out: Vec::new(), pending: Vec::new() }
+    }
+}
+
 thread_local! {
-    static VISITED: RefCell<Visited> = RefCell::new(Visited::new());
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::new());
+}
+
+#[inline(always)]
+fn prefetch(p: *const f32) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: prefetch is a hint and never faults, even for invalid addresses.
+    unsafe {
+        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        _mm_prefetch(p as *const i8, _MM_HINT_T0);
+        _mm_prefetch((p as *const i8).wrapping_add(64), _MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
 }
 
 pub struct Hnsw {
     dim: usize,
     params: Params,
     data: Vec<f32>,
-    /// links[node][layer] = neighbour ids
-    links: Vec<Vec<Vec<u32>>>,
+    /// Layer-0 links, flat: `s0` u32 per node = [count, neighbour ids...]. One contiguous array,
+    /// so reading a node's neighbours is a single cache-friendly slice instead of pointer chasing.
+    l0: Vec<u32>,
+    /// Slots per node in `l0` (1 count + room for 2*m links plus one transient overflow link).
+    s0: usize,
+    /// upper[node][layer - 1] = neighbour ids on layers >= 1 (empty for the ~94% of nodes on layer 0 only).
+    upper: Vec<Vec<Vec<u32>>>,
+    count: usize,
     entry: Option<u32>,
     max_level: usize,
     level_mult: f64,
@@ -102,7 +135,10 @@ impl Hnsw {
             dim,
             params,
             data: Vec::new(),
-            links: Vec::new(),
+            l0: Vec::new(),
+            s0: 2 * params.m + 2,
+            upper: Vec::new(),
+            count: 0,
             entry: None,
             max_level: 0,
             level_mult: 1.0 / (params.m as f64).ln(),
@@ -111,13 +147,18 @@ impl Hnsw {
     }
 
     pub fn len(&self) -> usize {
-        self.links.len()
+        self.count
     }
     pub fn is_empty(&self) -> bool {
-        self.links.is_empty()
+        self.count == 0
     }
     pub fn dim(&self) -> usize {
         self.dim
+    }
+
+    /// The stored vector for `id`, if it exists.
+    pub fn get(&self, id: u32) -> Option<&[f32]> {
+        ((id as usize) < self.count).then(|| self.vec(id))
     }
 
     #[inline]
@@ -126,44 +167,91 @@ impl Hnsw {
         &self.data[s..s + self.dim]
     }
 
+    #[inline]
+    fn neighbors(&self, id: u32, layer: usize) -> &[u32] {
+        if layer == 0 {
+            let b = id as usize * self.s0;
+            let n = self.l0[b] as usize;
+            &self.l0[b + 1..b + 1 + n]
+        } else {
+            &self.upper[id as usize][layer - 1]
+        }
+    }
+
+    fn set_neighbors(&mut self, id: u32, layer: usize, ids: &[u32]) {
+        if layer == 0 {
+            debug_assert!(ids.len() < self.s0);
+            let b = id as usize * self.s0;
+            self.l0[b] = ids.len() as u32;
+            self.l0[b + 1..b + 1 + ids.len()].copy_from_slice(ids);
+        } else {
+            self.upper[id as usize][layer - 1] = ids.to_vec();
+        }
+    }
+
+    fn push_neighbor(&mut self, id: u32, layer: usize, nb: u32) {
+        if layer == 0 {
+            let b = id as usize * self.s0;
+            let n = self.l0[b] as usize;
+            debug_assert!(n + 1 < self.s0);
+            self.l0[b + 1 + n] = nb;
+            self.l0[b] += 1;
+        } else {
+            self.upper[id as usize][layer - 1].push(nb);
+        }
+    }
+
+    fn neighbor_count(&self, id: u32, layer: usize) -> usize {
+        self.neighbors(id, layer).len()
+    }
+
     fn random_level(&mut self) -> usize {
         let u: f64 = self.rng.gen_range(f64::MIN_POSITIVE..1.0);
         (-u.ln() * self.level_mult).floor() as usize
     }
 
-    /// Best-first search on one layer. Returns up to `ef` results, nearest first.
-    fn search_layer(&self, q: &[f32], eps: &[Cand], ef: usize, layer: usize, vis: &mut Visited) -> Vec<Cand> {
-        vis.reset(self.len());
-        let mut cand: BinaryHeap<Reverse<Cand>> = BinaryHeap::new();
-        let mut top: BinaryHeap<Cand> = BinaryHeap::new();
+    /// Best-first search on one layer. Leaves up to `ef` results, nearest first, in `s.out`.
+    fn search_layer(&self, q: &[f32], eps: &[Cand], ef: usize, layer: usize, s: &mut Scratch) {
+        s.vis.reset(self.len());
+        s.cand.clear();
+        s.top.clear();
         for &e in eps {
-            vis.check_and_set(e.id);
-            cand.push(Reverse(e));
-            top.push(e);
-            if top.len() > ef {
-                top.pop();
+            s.vis.check_and_set(e.id);
+            s.cand.push(Reverse(e));
+            s.top.push(e);
+            if s.top.len() > ef {
+                s.top.pop();
             }
         }
-        while let Some(Reverse(c)) = cand.pop() {
-            if top.len() >= ef && c.d > top.peek().unwrap().d {
+        while let Some(Reverse(c)) = s.cand.pop() {
+            if s.top.len() >= ef && c.d > s.top.peek().unwrap().d {
                 break;
             }
-            for &nb in &self.links[c.id as usize][layer] {
-                if vis.check_and_set(nb) {
-                    continue;
+            // Pass 1: find unvisited neighbours and start loading their vectors from memory.
+            s.pending.clear();
+            for &nb in self.neighbors(c.id, layer) {
+                if !s.vis.check_and_set(nb) {
+                    prefetch(self.vec(nb).as_ptr());
+                    s.pending.push(nb);
                 }
+            }
+            // Pass 2: by now most of those vectors are in cache.
+            for i in 0..s.pending.len() {
+                let nb = s.pending[i];
                 let d = l2_sq(q, self.vec(nb));
-                if top.len() < ef || d < top.peek().unwrap().d {
+                if s.top.len() < ef || d < s.top.peek().unwrap().d {
                     let c2 = Cand { d, id: nb };
-                    cand.push(Reverse(c2));
-                    top.push(c2);
-                    if top.len() > ef {
-                        top.pop();
+                    s.cand.push(Reverse(c2));
+                    s.top.push(c2);
+                    if s.top.len() > ef {
+                        s.top.pop();
                     }
                 }
             }
         }
-        top.into_sorted_vec()
+        s.out.clear();
+        s.out.extend(s.top.drain());
+        s.out.sort_unstable();
     }
 
     /// Diversity heuristic: keep a candidate only if it is closer to the query
@@ -185,7 +273,8 @@ impl Hnsw {
     /// Recompute the link list of `node` on `layer` after it overflowed.
     fn shrunk_links(&self, node: u32, layer: usize, mmax: usize) -> Vec<u32> {
         let nv = self.vec(node);
-        let mut cands: Vec<Cand> = self.links[node as usize][layer]
+        let mut cands: Vec<Cand> = self
+            .neighbors(node, layer)
             .iter()
             .map(|&id| Cand { d: l2_sq(nv, self.vec(id)), id })
             .collect();
@@ -200,7 +289,9 @@ impl Hnsw {
         let id = self.len() as u32;
         let level = self.random_level();
         self.data.extend_from_slice(v);
-        self.links.push(vec![Vec::new(); level + 1]);
+        self.l0.resize(self.l0.len() + self.s0, 0);
+        self.upper.push(vec![Vec::new(); level]);
+        self.count += 1;
 
         let Some(entry) = self.entry else {
             self.entry = Some(id);
@@ -209,28 +300,30 @@ impl Hnsw {
         };
 
         let q = v.to_vec();
-        // Borrow the thread-local visited set for the whole insert (put back below).
-        let mut vis = VISITED.with(|c| std::mem::replace(&mut *c.borrow_mut(), Visited::new()));
+        // Borrow the thread-local scratch space for the whole insert (put back below).
+        let mut s = SCRATCH.with(|c| std::mem::replace(&mut *c.borrow_mut(), Scratch::new()));
         let mut ep = vec![Cand { d: l2_sq(&q, self.vec(entry)), id: entry }];
         for l in (level + 1..=self.max_level).rev() {
-            ep = self.search_layer(&q, &ep, 1, l, &mut vis);
-            ep.truncate(1);
+            self.search_layer(&q, &ep, 1, l, &mut s);
+            ep = s.out[..1].to_vec();
         }
         for l in (0..=level.min(self.max_level)).rev() {
-            let w = self.search_layer(&q, &ep, self.params.ef_construction, l, &mut vis);
+            self.search_layer(&q, &ep, self.params.ef_construction, l, &mut s);
+            let w = s.out.clone();
             let mmax = if l == 0 { self.params.m * 2 } else { self.params.m };
             let chosen = self.select_neighbors(&w, self.params.m);
-            self.links[id as usize][l] = chosen.iter().map(|c| c.id).collect();
+            let ids: Vec<u32> = chosen.iter().map(|c| c.id).collect();
+            self.set_neighbors(id, l, &ids);
             for c in &chosen {
-                self.links[c.id as usize][l].push(id);
-                if self.links[c.id as usize][l].len() > mmax {
+                self.push_neighbor(c.id, l, id);
+                if self.neighbor_count(c.id, l) > mmax {
                     let new_links = self.shrunk_links(c.id, l, mmax);
-                    self.links[c.id as usize][l] = new_links;
+                    self.set_neighbors(c.id, l, &new_links);
                 }
             }
             ep = w;
         }
-        VISITED.with(|c| *c.borrow_mut() = vis);
+        SCRATCH.with(|c| *c.borrow_mut() = s);
 
         if level > self.max_level {
             self.max_level = level;
@@ -247,16 +340,16 @@ impl Hnsw {
         if k == 0 {
             return Vec::new();
         }
-        VISITED.with(|cell| {
-            let mut vis = cell.borrow_mut();
+        SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
             let mut ep = vec![Cand { d: l2_sq(q, self.vec(entry)), id: entry }];
             for l in (1..=self.max_level).rev() {
-                ep = self.search_layer(q, &ep, 1, l, &mut vis);
-                ep.truncate(1);
+                self.search_layer(q, &ep, 1, l, &mut s);
+                ep.clear();
+                ep.push(s.out[0]);
             }
-            let mut res = self.search_layer(q, &ep, ef.max(k), 0, &mut vis);
-            res.truncate(k);
-            res.into_iter().map(|c| (c.id, c.d)).collect()
+            self.search_layer(q, &ep, ef.max(k), 0, &mut s);
+            s.out.iter().take(k).map(|c| (c.id, c.d)).collect()
         })
     }
 }

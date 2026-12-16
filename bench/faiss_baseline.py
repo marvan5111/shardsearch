@@ -29,7 +29,7 @@ idx.add(base)
 build = time.time() - t
 print(f"faiss build: {build:.1f}s ({n/build:.0f} inserts/s)")
 
-print("\n| ef_search | recall@10 | p50 (us) | p99 (us) | QPS (1 thread) |\n|---|---|---|---|---|")
+print("\n| ef_search | recall@10 | p50 (us) | p99 (us) | QPS (1 thread, per-query calls) | QPS (1 thread, one batched call) |\n|---|---|---|---|---|---|")
 for ef in efs:
     idx.hnsw.efSearch = ef
     for q in queries[:50]:
@@ -43,4 +43,8 @@ for ef in efs:
         hits += len(set(I[0]) & set(truth[qi]))
     secs = time.time() - t_all
     lat.sort()
-    print(f"| {ef} | {hits/(len(queries)*k):.4f} | {lat[len(lat)//2]:.0f} | {lat[int(len(lat)*0.99)]:.0f} | {len(queries)/secs:.0f} |")
+    # One call for all queries: no per-query Python overhead, still a single thread.
+    t = time.perf_counter()
+    idx.search(queries, k)
+    batch_qps = len(queries) / (time.perf_counter() - t)
+    print(f"| {ef} | {hits/(len(queries)*k):.4f} | {lat[len(lat)//2]:.0f} | {lat[int(len(lat)*0.99)]:.0f} | {len(queries)/secs:.0f} | {batch_qps:.0f} |")

@@ -9,7 +9,8 @@ service VectorService {
 }
 
 message InsertRequest { repeated float vector = 1; }
-message InsertResponse { uint32 id = 1; }
+// Behind a router the id is global: (shard index << 32) | the shard's local id.
+message InsertResponse { uint64 id = 1; }
 
 message SearchRequest {
   repeated float vector = 1;
@@ -17,8 +18,12 @@ message SearchRequest {
   // Search-time candidate list size. 0 means "use the server default".
   uint32 ef = 3;
 }
-message Neighbor { uint32 id = 1; float distance = 2; }
-message SearchResponse { repeated Neighbor neighbors = 1; }
+message Neighbor { uint64 id = 1; float distance = 2; }
+message SearchResponse {
+  repeated Neighbor neighbors = 1;
+  // Shards that did not answer (only non-zero when the router runs with --allow-partial).
+  uint32 shards_failed = 2;
+}
 
 message StatsRequest {}
 message StatsResponse {
@@ -27,4 +32,67 @@ message StatsResponse {
   uint64 wal_bytes = 3;
   uint64 recovered_records = 4;
   uint64 truncated_bytes = 5;
+  // Router only: how many shards are configured and how many answered.
+  uint32 shards_total = 6;
+  uint32 shards_up = 7;
 }
+
+// Replication and cluster control between nodes, and from the router to nodes.
+service ReplicaService {
+  // Leader -> follower: append entries to the follower's log.
+  rpc Append(AppendRequest) returns (AppendResponse);
+  // Leader -> follower: drop every entry at or after `len` (used to repair a diverged log).
+  rpc Truncate(TruncateRequest) returns (NodeStatusResponse);
+  // Leader -> follower: the epoch in which the entry at `index` was written.
+  rpc EpochAt(EpochAtRequest) returns (EpochAtResponse);
+  rpc Status(NodeStatusRequest) returns (NodeStatusResponse);
+  // Router -> node: become leader of `epoch`, replicating to `followers`.
+  rpc Promote(PromoteRequest) returns (NodeStatusResponse);
+  // Router -> node: a newer epoch exists. A leader steps down; everyone adopts the epoch.
+  rpc Fence(FenceRequest) returns (NodeStatusResponse);
+  // Router -> leader: start replicating to `addr` and bring it up to date now.
+  rpc AddFollower(AddFollowerRequest) returns (NodeStatusResponse);
+}
+
+message Entry {
+  uint64 index = 1;        // position in the log, which is also the vector's local id
+  uint64 entry_epoch = 2;  // epoch of the leader that first wrote this entry
+  repeated float vector = 3;
+}
+
+message AppendRequest {
+  uint64 leader_epoch = 1;
+  // Epoch of the entry just before entries[0]. The follower must hold the same entry there, or the logs differ.
+  uint64 prev_entry_epoch = 2;
+  repeated Entry entries = 3;
+}
+
+enum AppendReason {
+  OK = 0;
+  STALE_EPOCH = 1;       // the follower knows a newer epoch: the sender is no longer leader
+  OUT_OF_SEQUENCE = 2;   // the follower's log does not line up with these entries
+}
+
+message AppendResponse {
+  AppendReason reason = 1;
+  uint64 epoch = 2;  // the follower's epoch
+  uint64 len = 3;    // the follower's log length
+}
+
+message TruncateRequest { uint64 leader_epoch = 1; uint64 len = 2; }
+message EpochAtRequest { uint64 index = 1; }
+message EpochAtResponse { bool found = 1; uint64 entry_epoch = 2; }
+
+message NodeStatusRequest {}
+message FollowerInfo { string addr = 1; bool down = 2; }
+message NodeStatusResponse {
+  string role = 1;  // "leader", "follower" or "unassigned"
+  uint64 epoch = 2;
+  uint64 len = 3;
+  uint64 last_entry_epoch = 4;
+  repeated FollowerInfo followers = 5;
+}
+
+message PromoteRequest { uint64 epoch = 1; repeated string followers = 2; }
+message FenceRequest { uint64 epoch = 1; }
+message AddFollowerRequest { uint64 epoch = 1; string addr = 2; }

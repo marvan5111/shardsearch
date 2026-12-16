@@ -2,9 +2,12 @@
 //!
 //! File layout:
 //! ```text
-//! header : "SSWAL001" (8 bytes) | dim (u32 LE)
+//! header : "SSWAL002" (8 bytes) | dim (u32 LE)
 //! record : payload_len (u32 LE) | crc32(payload) (u32 LE) | payload
-//! payload: record_type (u8, 1 = insert) | dim x f32 LE
+//! payload: record_type (u8, 1 = insert) | epoch (u64 LE) | dim x f32 LE
+//!
+//! `epoch` is the replication epoch of the leader that first wrote the entry (0 on a standalone node).
+//! Replicas compare it to find where two logs diverge.
 //! ```
 //!
 //! Recovery replays records in order and stops at the first record that is short,
@@ -16,7 +19,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"SSWAL001";
+const MAGIC: &[u8; 8] = b"SSWAL002";
 const HEADER_LEN: u64 = 12;
 const REC_INSERT: u8 = 1;
 
@@ -67,7 +70,7 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 
 impl Wal {
     /// Opens (or creates) the log at `path`, calling `apply` for every valid record in order.
-    pub fn open(path: &Path, dim: usize, sync: SyncPolicy, mut apply: impl FnMut(&[f32])) -> io::Result<(Wal, Recovery)> {
+    pub fn open(path: &Path, dim: usize, sync: SyncPolicy, mut apply: impl FnMut(u64, &[f32])) -> io::Result<(Wal, Recovery)> {
         assert!(dim > 0);
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
         let file_len = file.metadata()?.len();
@@ -98,7 +101,7 @@ impl Wal {
             return Err(bad_data(format!("{}: WAL dimension is {file_dim}, but {dim} was requested", path.display())));
         }
 
-        let payload_len = 1 + dim * 4;
+        let payload_len = 1 + 8 + dim * 4;
         let mut good_end = HEADER_LEN;
         let mut payload = vec![0u8; payload_len];
         let mut vec_buf = vec![0f32; dim];
@@ -115,10 +118,11 @@ impl Wal {
             if crc32fast::hash(&payload) != crc || payload[0] != REC_INSERT {
                 break;
             }
-            for (dst, src) in vec_buf.iter_mut().zip(payload[1..].chunks_exact(4)) {
+            let epoch = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+            for (dst, src) in vec_buf.iter_mut().zip(payload[9..].chunks_exact(4)) {
                 *dst = f32::from_le_bytes(src.try_into().unwrap());
             }
-            apply(&vec_buf);
+            apply(epoch, &vec_buf);
             rec.records += 1;
             good_end += 8 + payload_len as u64;
         }
@@ -132,15 +136,25 @@ impl Wal {
         Ok((Wal { file, path: path.to_path_buf(), dim, sync, len: good_end }, rec))
     }
 
+    fn record_len(&self) -> u64 {
+        (8 + 1 + 8 + self.dim * 4) as u64
+    }
+
+    /// Number of records currently in the log.
+    pub fn records(&self) -> u64 {
+        (self.len - HEADER_LEN) / self.record_len()
+    }
+
     /// Appends one insert record. With `SyncPolicy::Always` it is durable when this returns.
     /// On error the log is rolled back to its previous length.
-    pub fn append(&mut self, v: &[f32]) -> io::Result<()> {
+    pub fn append(&mut self, epoch: u64, v: &[f32]) -> io::Result<()> {
         assert_eq!(v.len(), self.dim, "dimension mismatch");
-        let payload_len = 1 + self.dim * 4;
+        let payload_len = 1 + 8 + self.dim * 4;
         let mut buf = Vec::with_capacity(8 + payload_len);
         buf.extend_from_slice(&(payload_len as u32).to_le_bytes());
         buf.extend_from_slice(&[0u8; 4]); // crc placeholder
         buf.push(REC_INSERT);
+        buf.extend_from_slice(&epoch.to_le_bytes());
         for f in v {
             buf.extend_from_slice(&f.to_le_bytes());
         }
@@ -165,6 +179,26 @@ impl Wal {
         }
     }
 
+    /// Drops the log back to its first `n` records and makes that durable.
+    pub fn truncate_records(&mut self, n: u64) -> io::Result<()> {
+        let new_len = HEADER_LEN + n * self.record_len();
+        assert!(new_len <= self.len, "cannot truncate to more records than exist");
+        self.file.set_len(new_len)?;
+        self.file.seek(SeekFrom::Start(new_len))?;
+        if self.sync == SyncPolicy::Always {
+            self.file.sync_all()?;
+        }
+        self.len = new_len;
+        Ok(())
+    }
+
+    /// Removes the record appended last (used when replication of it failed).
+    pub fn rollback_last(&mut self) -> io::Result<()> {
+        let n = self.records();
+        assert!(n > 0, "nothing to roll back");
+        self.truncate_records(n - 1)
+    }
+
     pub fn len_bytes(&self) -> u64 {
         self.len
     }
@@ -183,15 +217,15 @@ mod tests {
     }
 
     fn write_all(path: &Path, dim: usize, data: &[Vec<f32>], sync: SyncPolicy) {
-        let (mut w, _) = Wal::open(path, dim, sync, |_| {}).unwrap();
+        let (mut w, _) = Wal::open(path, dim, sync, |_, _| {}).unwrap();
         for v in data {
-            w.append(v).unwrap();
+            w.append(0, v).unwrap();
         }
     }
 
     fn replay(path: &Path, dim: usize) -> (Vec<Vec<f32>>, Recovery) {
         let mut got = Vec::new();
-        let (_, rec) = Wal::open(path, dim, SyncPolicy::Never, |v| got.push(v.to_vec())).unwrap();
+        let (_, rec) = Wal::open(path, dim, SyncPolicy::Never, |_, v| got.push(v.to_vec())).unwrap();
         (got, rec)
     }
 
@@ -222,8 +256,8 @@ mod tests {
         assert!(rec.truncated_bytes > 0);
 
         // Appending after recovery must produce a log that replays all 5 records again.
-        let (mut w, _) = Wal::open(&p, 4, SyncPolicy::Never, |_| {}).unwrap();
-        w.append(&data[4]).unwrap();
+        let (mut w, _) = Wal::open(&p, 4, SyncPolicy::Never, |_, _| {}).unwrap();
+        w.append(0, &data[4]).unwrap();
         drop(w);
         let (got, rec) = replay(&p, 4);
         assert_eq!(got, data);
@@ -236,7 +270,7 @@ mod tests {
         let p = dir.path().join("wal");
         let data = vecs(6, 4);
         write_all(&p, 4, &data, SyncPolicy::Never);
-        let rec_len = 8 + 1 + 4 * 4;
+        let rec_len = 8 + 1 + 8 + 4 * 4;
         let mut bytes = std::fs::read(&p).unwrap();
         // Flip one bit inside record #3 (index 2).
         let off = HEADER_LEN as usize + 2 * rec_len + 12;
@@ -266,7 +300,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("wal");
         write_all(&p, 4, &vecs(2, 4), SyncPolicy::Never);
-        let err = Wal::open(&p, 8, SyncPolicy::Never, |_| {}).err().unwrap();
+        let err = Wal::open(&p, 8, SyncPolicy::Never, |_, _| {}).err().unwrap();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
 
@@ -275,7 +309,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("wal");
         std::fs::write(&p, b"this is definitely not a wal file").unwrap();
-        assert!(Wal::open(&p, 4, SyncPolicy::Never, |_| {}).is_err());
+        assert!(Wal::open(&p, 4, SyncPolicy::Never, |_, _| {}).is_err());
     }
 
     #[test]
@@ -288,6 +322,29 @@ mod tests {
         assert_eq!(rec.records, 0);
         write_all(&p, 4, &vecs(2, 4), SyncPolicy::Never);
         assert_eq!(replay(&p, 4).0.len(), 2);
+    }
+
+    #[test]
+    fn epochs_roundtrip_and_truncate_and_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("wal");
+        let data = vecs(6, 4);
+        let (mut w, _) = Wal::open(&p, 4, SyncPolicy::Always, |_, _| {}).unwrap();
+        for (i, v) in data.iter().enumerate() {
+            w.append(1 + i as u64 / 2, v).unwrap(); // epochs 1,1,2,2,3,3
+        }
+        assert_eq!(w.records(), 6);
+        w.rollback_last().unwrap();
+        assert_eq!(w.records(), 5);
+        w.truncate_records(3).unwrap();
+        w.append(7, &data[3]).unwrap();
+        drop(w);
+        let mut got = Vec::new();
+        let (_, rec) = Wal::open(&p, 4, SyncPolicy::Never, |e, v| got.push((e, v.to_vec()))).unwrap();
+        assert_eq!(rec, Recovery { records: 4, truncated_bytes: 0 });
+        let epochs: Vec<u64> = got.iter().map(|g| g.0).collect();
+        assert_eq!(epochs, vec![1, 1, 2, 7]);
+        assert_eq!(got[3].1, data[3]);
     }
 
     #[test]

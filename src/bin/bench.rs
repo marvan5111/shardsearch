@@ -3,8 +3,7 @@
 //! Synthetic (default):  cargo run --release --bin bench -- --n 100000 --dim 128
 //! Real data (SIFT1M):   cargo run --release --bin bench -- --base sift_base.fvecs --query sift_query.fvecs
 
-use rand::{rngs::StdRng, Rng, SeedableRng};
-use shardsearch::{brute::exact_knn, Hnsw, Params};
+use shardsearch::{brute::exact_knn, datagen::clustered, Hnsw, Params};
 use std::io::Read;
 use std::time::Instant;
 
@@ -72,26 +71,6 @@ fn write_fvecs(path: &str, dim: usize, data: &[f32]) {
     std::fs::write(path, out).unwrap_or_else(|e| panic!("{path}: {e}"));
 }
 
-fn gauss(r: &mut StdRng) -> f32 {
-    let u1: f32 = r.gen_range(f32::MIN_POSITIVE..1.0);
-    let u2: f32 = r.gen();
-    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos()
-}
-
-/// Clustered Gaussian mixture: closer to real embeddings than uniform noise.
-fn synthetic(n: usize, dim: usize, seed: u64) -> Vec<f32> {
-    let mut r = StdRng::seed_from_u64(seed);
-    let centers: Vec<f32> = (0..256 * dim).map(|_| gauss(&mut r) * 2.0).collect();
-    let mut out = Vec::with_capacity(n * dim);
-    for _ in 0..n {
-        let c = r.gen_range(0..256) * dim;
-        for j in 0..dim {
-            out.push(centers[c + j] + gauss(&mut r) * 0.6);
-        }
-    }
-    out
-}
-
 fn pct(sorted_us: &[f64], p: f64) -> f64 {
     let idx = ((sorted_us.len() as f64 - 1.0) * p).round() as usize;
     sorted_us[idx]
@@ -107,7 +86,7 @@ fn main() {
             queries.truncate(a.queries * d1);
             (d1, base, queries)
         }
-        _ => (a.dim, synthetic(a.n, a.dim, 1), synthetic(a.queries, a.dim, 2)),
+        _ => (a.dim, clustered(a.n, a.dim, 7, 1), clustered(a.queries, a.dim, 7, 2)),
     };
     if let Some(prefix) = &a.dump {
         write_fvecs(&format!("{prefix}_base.fvecs"), dim, &base);
